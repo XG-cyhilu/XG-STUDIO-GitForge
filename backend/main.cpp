@@ -72,20 +72,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* env) {
     if (FAILED(result) || !env) return result;
 
-    // 设置前端资源虚拟主机映射（ICoreWebView2_3 接口）
-    ComPtr<ICoreWebView2_3> env3;
-    if (SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env3)))) {
-        env3->SetVirtualHostNameToFolderMapping(
-            kVirtualHost, frontend_dir().c_str(),
-            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-    }
+    std::wstring fdir = frontend_dir();
 
     auto controller_handler = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-        [](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
+        [fdir](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
             if (FAILED(hr) || !controller) return hr;
 
             g_controller = controller;
             g_controller->get_CoreWebView2(&g_webview);
+
+            // 设置前端资源虚拟主机映射（ICoreWebView2_3 是 WebView 主对象的接口）
+            ComPtr<ICoreWebView2_3> wv3;
+            if (SUCCEEDED(g_webview->QueryInterface(IID_PPV_ARGS(&wv3)))) {
+                wv3->SetVirtualHostNameToFolderMapping(
+                    kVirtualHost, fdir.c_str(),
+                    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+            }
 
             // 设置
             ComPtr<ICoreWebView2Settings> settings;

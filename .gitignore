@@ -20,3 +20,6 @@ config.json
 *.suo
 .idea/
 .vscode/
+
+# WorkBuddy 工作区数据
+.workbuddy/
