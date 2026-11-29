@@ -6,6 +6,7 @@
 #include <string>
 #include <memory>
 #include <fstream>
+#include <functional>
 
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
@@ -126,21 +127,8 @@ static void resize_webview() {
     g_controller->put_Bounds(RECT{0, 0, rc.right - rc.left, rc.bottom - rc.top});
 }
 
-static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-        case WM_SIZE:
-            resize_webview();
-            return 0;
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            return 0;
-        default:
-            return DefWindowProcW(hwnd, msg, wp, lp);
-    }
-}
-
-// 用现代 IFileOpenDialog 选择文件夹（以主窗口为父窗口，UI 线程调用）
-static std::wstring pick_folder() {
+// 文件夹选择对话框（必须在 UI 线程执行，IFileOpenDialog 需要消息泵）
+static std::wstring pick_folder_ui() {
     std::wstring result;
     IFileOpenDialog* pfd = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd));
@@ -161,6 +149,38 @@ static std::wstring pick_folder() {
         pfd->Release();
     }
     return result;
+}
+
+#define WM_PICK_FOLDER (WM_APP + 100)
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_SIZE:
+            resize_webview();
+            return 0;
+        case WM_PICK_FOLDER: {
+            auto* ctx = reinterpret_cast<std::function<void(std::wstring)>*>(lp);
+            if (ctx) {
+                std::wstring result = pick_folder_ui();
+                (*ctx)(result);
+                delete ctx;
+            }
+            return 0;
+        }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+// 异步选择文件夹：把完成回调投递到 UI 线程消息循环中执行（不阻塞 WebView2 回调）
+static void pick_folder_async(std::function<void(std::wstring)> cb) {
+    auto* ctx = new std::function<void(std::wstring)>(std::move(cb));
+    if (!PostMessageW(g_hwnd, WM_PICK_FOLDER, 0, reinterpret_cast<LPARAM>(ctx))) {
+        delete ctx;
+    }
 }
 
 // WebView2 环境创建完成的回调
@@ -282,7 +302,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     UpdateWindow(g_hwnd);
 
     // 注册文件夹选择回调（供前端「打开本地仓库/新建仓库」调用）
-    gitforge::g_folderPicker = []() -> std::wstring { return pick_folder(); };
+    gitforge::g_folderPicker = [](std::function<void(std::wstring)> cb) {
+        pick_folder_async(std::move(cb));
+    };
 
     // 创建 WebView2 环境
     ComPtr<ICoreWebView2EnvironmentOptions> options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();

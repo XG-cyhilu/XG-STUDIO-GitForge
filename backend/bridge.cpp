@@ -11,7 +11,7 @@ namespace gitforge {
 using nlohmann::json;
 
 // 文件夹选择回调（由 main.cpp 注册）
-std::function<std::wstring()> g_folderPicker;
+std::function<void(std::function<void(std::wstring)>)> g_folderPicker;
 
 // 应用配置路径：exe 同目录 config.json
 static std::string app_config_path() {
@@ -172,17 +172,20 @@ void Bridge::dispatch(long long id, const std::string& method, const json& param
             respond(id, json{{"ok", true}});
         }
         else if (method == "selectFolder") {
-            // 调用宿主注册的文件夹选择对话框（IFileOpenDialog）
-            std::string folder;
+            // 异步弹出文件夹选择框（避免在 WebView2 回调里同步弹模态框导致死锁）
             if (g_folderPicker) {
-                std::wstring wf = g_folderPicker();
-                if (!wf.empty()) {
-                    int len = WideCharToMultiByte(CP_UTF8, 0, wf.c_str(), -1, nullptr, 0, nullptr, nullptr);
-                    folder.resize(len - 1);
-                    WideCharToMultiByte(CP_UTF8, 0, wf.c_str(), -1, &folder[0], len, nullptr, nullptr);
-                }
+                g_folderPicker([this, id](std::wstring wf) {
+                    std::string folder;
+                    if (!wf.empty()) {
+                        int len = WideCharToMultiByte(CP_UTF8, 0, wf.c_str(), -1, nullptr, 0, nullptr, nullptr);
+                        folder.resize(len - 1);
+                        WideCharToMultiByte(CP_UTF8, 0, wf.c_str(), -1, &folder[0], len, nullptr, nullptr);
+                    }
+                    respond(id, json{{"ok", true}, {"folder", folder}});
+                });
+            } else {
+                respond(id, json{{"ok", true}, {"folder", ""}});
             }
-            respond(id, json{{"ok", true}, {"folder", folder}});
         }
         else {
             respondError(id, "未知方法: " + method);

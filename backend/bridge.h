@@ -36,7 +36,8 @@ private:
     void respondError(long long id, const std::string& msg);
 };
 
-// 文件夹选择回调：由宿主（main.cpp）注册，返回选中的文件夹路径（宽字符，可为空）
-extern std::function<std::wstring()> g_folderPicker;
+// 异步文件夹选择：由宿主（main.cpp）注册。调用时传入完成回调，
+// 对话框关闭后在 UI 线程把选中路径（空串表示取消）交给回调。
+extern std::function<void(std::function<void(std::wstring)>)> g_folderPicker;
 
 } // namespace gitforge
