@@ -1,38 +1,50 @@
-cmake_minimum_required(VERSION 3.20)
-
-project(GitForge VERSION 0.1.0 LANGUAGES C CXX)
+cmake_minimum_required(VERSION 3.21)
+project(GitForge VERSION 1.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# 输出目录统一放到 build/out 下，方便运行时定位 frontend
-set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/out)
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/out)
-set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/out)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
 
-# ---------------------------------------------------------------------------
-# libgit2（静态库）
-# ---------------------------------------------------------------------------
+# 产物统一输出到 build/out
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/out)
+foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${cfg} ${CMAKE_BINARY_DIR}/out)
+endforeach()
+
+# ---------- libgit2 ----------
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(BUILD_CLAR OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(BUILD_CLI OFF CACHE BOOL "" FORCE)
 set(BUILD_FUZZERS OFF CACHE BOOL "" FORCE)
-set(USE_SSH OFF CACHE BOOL "" FORCE)
-set(USE_BUNDLED_ZLIB ON CACHE BOOL "" FORCE)
-set(STATIC_CRT OFF CACHE BOOL "" FORCE)  # 使用动态 CRT(/MD)，与主程序一致
+set(USE_SSH OFF CACHE STRING "" FORCE)
+set(USE_GSSAPI OFF CACHE BOOL "" FORCE)
+set(USE_HTTPS WinHTTP CACHE STRING "" FORCE)
+set(USE_SHA256 ON CACHE STRING "" FORCE)
 
-add_subdirectory(third_party/libgit2)
+if(NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/libgit2)
+    message(FATAL_ERROR "缺少 third_party/libgit2，请先运行 build.ps1 自动下载依赖")
+endif()
+add_subdirectory(third_party/libgit2 EXCLUDE_FROM_ALL)
 
-# ---------------------------------------------------------------------------
-# WebView2 SDK
-# ---------------------------------------------------------------------------
-set(WEBVIEW2_SDK_DIR ${CMAKE_SOURCE_DIR}/third_party/webview2-sdk)
-set(WEBVIEW2_INCLUDE_DIR ${WEBVIEW2_SDK_DIR}/build/native/include)
+if(TARGET libgit2package)
+    set(GITFORGE_LIBGIT2 libgit2package)
+elseif(TARGET libgit2)
+    set(GITFORGE_LIBGIT2 libgit2)
+else()
+    message(FATAL_ERROR "libgit2 构建目标未找到")
+endif()
+message(STATUS "libgit2 target: ${GITFORGE_LIBGIT2}")
 
-# ---------------------------------------------------------------------------
-# 主程序
-# ---------------------------------------------------------------------------
+# ---------- WebView2 ----------
+set(WEBVIEW2_ROOT ${CMAKE_SOURCE_DIR}/third_party/webview2)
+if(NOT EXISTS ${WEBVIEW2_ROOT}/build/native/include/WebView2.h)
+    message(FATAL_ERROR "缺少 WebView2 SDK，请先运行 build.ps1 自动下载依赖")
+endif()
+
 add_executable(GitForge WIN32
     backend/main.cpp
     backend/bridge.cpp
@@ -40,37 +52,11 @@ add_executable(GitForge WIN32
 )
 
 target_include_directories(GitForge PRIVATE
-    ${CMAKE_SOURCE_DIR}/backend
-    ${WEBVIEW2_INCLUDE_DIR}
-)
-
-# libgit2 头文件（源码树内）
-target_include_directories(GitForge PRIVATE
-    ${CMAKE_SOURCE_DIR}/third_party/libgit2/include
-)
-
-target_link_libraries(GitForge PRIVATE
-    libgit2package
-    ${WEBVIEW2_SDK_DIR}/build/native/x64/WebView2LoaderStatic.lib
-)
-
-# Windows 系统库
-target_link_libraries(GitForge PRIVATE
-    user32
-    gdi32
-    ole32
-    oleaut32
-    shell32
-    shlwapi
-    version
-    advapi32
-    comctl32
-    windowscodecs
-    winhttp
-    crypt32
-    rpcrt4
-    bcrypt
-    ws2_32
+    backend
+    third_party
+    third_party/libgit2/include
+    ${CMAKE_BINARY_DIR}/third_party/libgit2/include
+    ${WEBVIEW2_ROOT}/build/native/include
 )
 
 target_compile_definitions(GitForge PRIVATE
@@ -78,18 +64,40 @@ target_compile_definitions(GitForge PRIVATE
     _UNICODE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
-    _WIN32_WINNT=0x0A00
+    _CRT_SECURE_NO_WARNINGS
 )
 
-# 启用 utf-8 源文件
 if(MSVC)
-    target_compile_options(GitForge PRIVATE /utf-8 /W3 /EHsc)
+    target_compile_options(GitForge PRIVATE /utf-8 /W3 /EHsc /MP)
 endif()
 
-# 复制前端资源到输出目录
+target_link_libraries(GitForge PRIVATE
+    ${GITFORGE_LIBGIT2}
+    ${WEBVIEW2_ROOT}/build/native/x64/WebView2LoaderStatic.lib
+    user32 gdi32 ole32 oleaut32 shell32 shlwapi advapi32 dwmapi
+    winhttp ws2_32 crypt32 secur32 rpcrt4 bcrypt
+)
+
+# ---------- 拷贝前端资源 ----------
 add_custom_command(TARGET GitForge POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_SOURCE_DIR}/frontend
         $<TARGET_FILE_DIR:GitForge>/frontend
-    COMMENT "Copying frontend assets"
+    COMMENT "复制前端资源到输出目录"
+)
+
+# ---------- 引擎自检（控制台，仅开发使用） ----------
+add_executable(GitForgeTest backend/git_engine.cpp tools/selftest.cpp)
+target_include_directories(GitForgeTest PRIVATE
+    backend
+    third_party
+    third_party/libgit2/include
+    ${CMAKE_BINARY_DIR}/third_party/libgit2/include
+)
+target_compile_definitions(GitForgeTest PRIVATE UNICODE _UNICODE NOMINMAX)
+if(MSVC)
+    target_compile_options(GitForgeTest PRIVATE /utf-8 /W3 /EHsc)
+endif()
+target_link_libraries(GitForgeTest PRIVATE ${GITFORGE_LIBGIT2}
+    winhttp ws2_32 crypt32 secur32 rpcrt4 bcrypt
 )

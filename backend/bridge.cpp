@@ -1,198 +1,399 @@
 #include "bridge.h"
+
 #include "git_engine.h"
 
-#include <windows.h>
+#ifndef interface
+#define interface struct
+#endif
+#include <WebView2.h>
+#include <git2.h>
 #include <shlobj.h>
-#include <thread>
+#include <shobjidl.h>
+#include <shellapi.h>
+
+#include <algorithm>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
 
 namespace gitforge {
 
-using nlohmann::json;
+namespace {
 
-// 文件夹选择回调（由 main.cpp 注册）
-std::function<void(std::function<void(std::wstring)>)> g_folderPicker;
-
-// 应用配置路径：exe 同目录 config.json
-static std::string app_config_path() {
-    wchar_t exe[MAX_PATH] = {0};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring ws(exe);
-    size_t pos = ws.find_last_of(L"\\/");
-    std::wstring dir = ws.substr(0, pos + 1);
-    // 转 UTF-8
-    int len = WideCharToMultiByte(CP_UTF8, 0, dir.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string out(len - 1, 0);
-    WideCharToMultiByte(CP_UTF8, 0, dir.c_str(), -1, &out[0], len, nullptr, nullptr);
-    return out + "config.json";
+std::wstring Utf8ToWide(const std::string& text) {
+    if (text.empty()) return L"";
+    int len = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0);
+    std::wstring out(len, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), (int)text.size(), out.data(), len);
+    return out;
 }
 
-json Bridge::loadAppConfig() {
-    std::ifstream in(app_config_path());
-    if (!in.good()) return json::object();
-    json cfg;
-    try {
-        in >> cfg;
-    } catch (...) {
-        return json::object();
+std::string WideToUtf8(const std::wstring& text) {
+    if (text.empty()) return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    std::string out(len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::vector<std::string> StringList(const nlohmann::json& payload, const char* key) {
+    std::vector<std::string> list;
+    if (payload.contains(key) && payload[key].is_array()) {
+        for (const auto& item : payload[key]) {
+            if (item.is_string()) list.push_back(item.get<std::string>());
+        }
+    } else if (payload.contains(key) && payload[key].is_string()) {
+        list.push_back(payload[key].get<std::string>());
     }
-    return cfg;
+    return list;
 }
 
-void Bridge::saveAppConfig(const json& cfg) {
-    std::ofstream out(app_config_path());
-    if (out.good()) out << cfg.dump(2);
+std::string PickFolder(HWND owner, const std::wstring& title) {
+    IFileOpenDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dialog))))
+        return "";
+    DWORD options = 0;
+    dialog->GetOptions(&options);
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    if (!title.empty()) dialog->SetTitle(title.c_str());
+
+    std::string result;
+    if (SUCCEEDED(dialog->Show(owner))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item)) && item) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                result = WideToUtf8(path);
+                CoTaskMemFree(path);
+            }
+            item->Release();
+        }
+    }
+    dialog->Release();
+    return result;
 }
 
-void Bridge::push(const std::string& event, const json& data) {
-    json msg;
-    msg["type"] = "event";
-    msg["event"] = event;
-    msg["data"] = data;
-    reply_(msg.dump());
+nlohmann::json Ok() {
+    nlohmann::json j;
+    j["done"] = true;
+    return j;
 }
 
-void Bridge::respond(long long id, const json& result) {
-    json msg;
-    msg["id"] = id;
-    msg["result"] = result;
-    reply_(msg.dump());
+} // namespace
+
+Bridge& Bridge::Get() {
+    static Bridge bridge;
+    return bridge;
 }
 
-void Bridge::respondError(long long id, const std::string& msg) {
-    json err;
-    err["ok"] = false;
-    err["error"] = msg;
-    respond(id, err);
+std::string Bridge::StatePath() {
+    wchar_t* appData = nullptr;
+    std::string base;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appData)) && appData) {
+        base = WideToUtf8(appData);
+        CoTaskMemFree(appData);
+    }
+    if (base.empty()) base = ".";
+    fs::path dir = fs::u8path(base) / "GitForge";
+    fs::create_directories(dir);
+    return (dir / "state.json").u8string();
 }
 
-void Bridge::handleMessage(const std::string& text) {
-    json msg;
+void Bridge::LoadState() {
+    state_ = nlohmann::json::object();
+    state_["recent"] = nlohmann::json::array();
+    state_["github"] = {{"user", ""}, {"token", ""}};
+    state_["author"] = {{"name", ""}, {"email", ""}};
+    state_["version"] = 1;
+
     try {
-        msg = json::parse(text);
+        std::string path = StatePath();
+        if (!fs::exists(fs::u8path(path))) {
+            SaveState();
+            return;
+        }
+        std::ifstream in(fs::u8path(path), std::ios::binary);
+        nlohmann::json parsed = nlohmann::json::parse(in);
+        if (parsed.is_object()) {
+            for (const auto& key : {"recent", "github", "author"}) {
+                if (parsed.contains(key)) state_[key] = parsed[key];
+            }
+        }
+    } catch (...) {
+        // 状态文件损坏时使用默认值
+    }
+}
+
+void Bridge::SaveState() {
+    try {
+        std::ofstream out(fs::u8path(StatePath()), std::ios::binary | std::ios::trunc);
+        out << state_.dump(2);
+    } catch (...) {
+    }
+}
+
+void Bridge::TouchRecent(const std::string& path, const std::string& name) {
+    nlohmann::json item;
+    item["path"] = path;
+    item["name"] = name;
+    item["time"] = (long long)time(nullptr);
+
+    nlohmann::json recent = nlohmann::json::array();
+    recent.push_back(item);
+    for (const auto& entry : state_["recent"]) {
+        if (entry.value("path", "") == path) continue;
+        recent.push_back(entry);
+        if (recent.size() >= 10) break;
+    }
+    state_["recent"] = recent;
+    SaveState();
+}
+
+void Bridge::ApplyCredentials() {
+    Engine::Get().SetCredentials(state_["github"].value("user", ""), state_["github"].value("token", ""));
+}
+
+void Bridge::Initialize() {
+    git_libgit2_init();
+    LoadState();
+}
+
+void Bridge::HandleMessage(const std::wstring& jsonText, void* senderPtr) {
+    auto* sender = static_cast<ICoreWebView2*>(senderPtr);
+    if (!sender) return;
+
+    nlohmann::json request;
+    try {
+        request = nlohmann::json::parse(WideToUtf8(jsonText));
     } catch (...) {
         return;
     }
-    if (!msg.contains("id") || !msg.contains("method")) return;
 
-    long long id = msg["id"].get<long long>();
-    std::string method = msg["method"].get<std::string>();
-    json params = msg.value("params", json::object());
+    nlohmann::json response;
+    response["id"] = request.value("id", 0);
+    try {
+        std::string action = request.value("action", "");
+        nlohmann::json payload = request.contains("payload") ? request["payload"] : nlohmann::json::object();
+        response["ok"] = true;
+        response["data"] = Dispatch(action, payload);
+    } catch (const std::exception& e) {
+        std::string message = e.what();
+        response["ok"] = false;
+        response["error"] = message;
 
-    dispatch(id, method, params);
+        std::string code = "GIT";
+        if (message.find("认证") != std::string::npos || message.find("credential") != std::string::npos ||
+            message.find("Unauthorized") != std::string::npos || message.find("authenticate") != std::string::npos) {
+            code = "AUTH";
+        } else if (message.find("冲突") != std::string::npos) {
+            code = "CONFLICT";
+        } else if (message.find("尚未打开仓库") != std::string::npos) {
+            code = "NO_REPO";
+        } else if (message.find("尚未配置") != std::string::npos) {
+            code = "NO_SIGNATURE";
+        }
+        response["code"] = code;
+    } catch (...) {
+        response["ok"] = false;
+        response["error"] = "未知错误";
+        response["code"] = "GIT";
+    }
+
+    std::string payloadText;
+    try {
+        payloadText = response.dump();
+    } catch (...) {
+        nlohmann::json fallback;
+        fallback["id"] = request.value("id", 0);
+        fallback["ok"] = false;
+        fallback["error"] = "返回数据编码异常，请重试";
+        fallback["code"] = "GIT";
+        payloadText = fallback.dump();
+    }
+    std::wstring reply = Utf8ToWide(payloadText);
+    sender->PostWebMessageAsJson(reply.c_str());
 }
 
-void Bridge::dispatch(long long id, const std::string& method, const json& params) {
-    // 同步方法
-    auto p = [&](const char* k) -> std::string {
-        return params.contains(k) ? params[k].get<std::string>() : "";
-    };
+nlohmann::json Bridge::Dispatch(const std::string& action, const nlohmann::json& payload) {
+    auto& engine = Engine::Get();
 
-    try {
-        if (method == "openRepo") {
-            respond(id, GitEngine::openRepo(p("path")));
-        }
-        else if (method == "initRepo") {
-            respond(id, GitEngine::initRepo(p("path")));
-        }
-        else if (method == "status") {
-            respond(id, GitEngine::status(p("path")));
-        }
-        else if (method == "stage") {
-            std::vector<std::string> files = params["files"].get<std::vector<std::string>>();
-            respond(id, GitEngine::stage(p("path"), files, params.value("stage", true)));
-        }
-        else if (method == "stageAll") {
-            respond(id, GitEngine::stageAll(p("path"), params.value("stage", true)));
-        }
-        else if (method == "commit") {
-            respond(id, GitEngine::commit(p("path"), p("message")));
-        }
-        else if (method == "log") {
-            respond(id, GitEngine::log(p("path"), params.value("count", 100), params.value("skip", 0)));
-        }
-        else if (method == "diff") {
-            respond(id, GitEngine::diff(p("path"), p("file"), params.value("staged", false)));
-        }
-        else if (method == "branches") {
-            respond(id, GitEngine::branches(p("path")));
-        }
-        else if (method == "createBranch") {
-            respond(id, GitEngine::createBranch(p("path"), p("name")));
-        }
-        else if (method == "checkoutBranch") {
-            respond(id, GitEngine::checkoutBranch(p("path"), p("name")));
-        }
-        else if (method == "currentBranch") {
-            respond(id, GitEngine::currentBranch(p("path")));
-        }
-        else if (method == "remotes") {
-            respond(id, GitEngine::remotes(p("path")));
-        }
-        else if (method == "addRemote") {
-            respond(id, GitEngine::addRemote(p("path"), p("name"), p("url")));
-        }
-        else if (method == "config") {
-            respond(id, GitEngine::config(p("path")));
-        }
-        else if (method == "setConfig") {
-            respond(id, GitEngine::setConfig(p("path"), p("key"), p("value")));
-        }
-        else if (method == "cloneRepo") {
-            // 异步执行（耗时较长）
-            std::string url = p("url"), dest = p("path");
-            std::thread([this, id, url, dest]() {
-                json r = GitEngine::cloneRepo(url, dest);
-                respond(id, r);
-            }).detach();
-        }
-        else if (method == "push") {
-            std::string path = p("path");
-            std::thread([this, id, path]() { respond(id, GitEngine::push(path)); }).detach();
-        }
-        else if (method == "pull") {
-            std::string path = p("path");
-            std::thread([this, id, path]() { respond(id, GitEngine::pull(path)); }).detach();
-        }
-        else if (method == "fetch") {
-            std::string path = p("path");
-            std::thread([this, id, path]() { respond(id, GitEngine::fetch(path)); }).detach();
-        }
-        else if (method == "saveConfig") {
-            json cfg = params.value("config", json::object());
-            saveAppConfig(cfg);
-            respond(id, json{{"ok", true}});
-        }
-        else if (method == "loadConfig") {
-            respond(id, json{{"ok", true}, {"config", loadAppConfig()}});
-        }
-        else if (method == "setCredentials") {
-            g_credentials.username = params.value("username", std::string(""));
-            g_credentials.token = params.value("token", std::string(""));
-            respond(id, json{{"ok", true}});
-        }
-        else if (method == "selectFolder") {
-            // 异步弹出文件夹选择框（避免在 WebView2 回调里同步弹模态框导致死锁）
-            if (g_folderPicker) {
-                g_folderPicker([this, id](std::wstring wf) {
-                    std::string folder;
-                    if (!wf.empty()) {
-                        int len = WideCharToMultiByte(CP_UTF8, 0, wf.c_str(), -1, nullptr, 0, nullptr, nullptr);
-                        folder.resize(len - 1);
-                        WideCharToMultiByte(CP_UTF8, 0, wf.c_str(), -1, &folder[0], len, nullptr, nullptr);
-                    }
-                    respond(id, json{{"ok", true}, {"folder", folder}});
-                });
+    if (action == "app.version") {
+        nlohmann::json data;
+        data["version"] = "1.0.0";
+        return data;
+    }
+
+    if (action == "app.startupRepo") {
+        nlohmann::json data;
+        data["path"] = startupRepo_;
+        startupRepo_.clear();
+        return data;
+    }
+
+    if (action == "app.pickFolder") {
+        std::string title = payload.value("title", "选择文件夹");
+        nlohmann::json data;
+        data["path"] = PickFolder(owner_, Utf8ToWide(title));
+        return data;
+    }
+
+    if (action == "app.openFolder" || action == "app.openUrl") {
+        std::string target = payload.value("path", "");
+        if (target.empty()) target = payload.value("url", "");
+        if (!target.empty()) {
+            std::wstring wide = Utf8ToWide(target);
+            if (action == "app.openUrl") {
+                ShellExecuteW(nullptr, L"open", wide.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             } else {
-                respond(id, json{{"ok", true}, {"folder", ""}});
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", wide.c_str(), nullptr, SW_SHOWNORMAL);
             }
         }
-        else {
-            respondError(id, "未知方法: " + method);
-        }
-    } catch (const std::exception& e) {
-        respondError(id, std::string("后端异常: ") + e.what());
+        return Ok();
     }
+
+    if (action == "state.get") {
+        nlohmann::json data;
+        data["recent"] = state_["recent"];
+        data["github"] = state_["github"];
+        data["author"] = state_["author"];
+        for (auto& item : data["recent"]) {
+            item["exists"] = fs::exists(fs::u8path(item.value("path", "")));
+        }
+        return data;
+    }
+
+    if (action == "state.removeRecent") {
+        std::string path = payload.value("path", "");
+        nlohmann::json recent = nlohmann::json::array();
+        for (const auto& item : state_["recent"]) {
+            if (item.value("path", "") != path) recent.push_back(item);
+        }
+        state_["recent"] = recent;
+        SaveState();
+        return Ok();
+    }
+
+    if (action == "state.setGithub") {
+        state_["github"]["user"] = payload.value("user", "");
+        state_["github"]["token"] = payload.value("token", "");
+        SaveState();
+        ApplyCredentials();
+        return Ok();
+    }
+
+    if (action == "state.setAuthor") {
+        state_["author"]["name"] = payload.value("name", "");
+        state_["author"]["email"] = payload.value("email", "");
+        SaveState();
+        return Ok();
+    }
+
+    if (action == "repo.open") {
+        std::string path = payload.value("path", "");
+        engine.Open(path);
+        TouchRecent(engine.RepoPath(), engine.RepoName());
+        return engine.Status();
+    }
+
+    if (action == "repo.init") {
+        std::string path = payload.value("path", "");
+        engine.Init(path);
+        TouchRecent(engine.RepoPath(), engine.RepoName());
+        return engine.Status();
+    }
+
+    if (action == "repo.clone") {
+        std::string url = payload.value("url", "");
+        std::string path = payload.value("path", "");
+        ApplyCredentials();
+        engine.Clone(url, path);
+        TouchRecent(engine.RepoPath(), engine.RepoName());
+        return engine.Status();
+    }
+
+    if (action == "repo.close") {
+        engine.Close();
+        return Ok();
+    }
+
+    if (action == "repo.status") return engine.Status();
+
+    if (action == "repo.diff") {
+        std::string path = payload.value("path", "");
+        bool staged = payload.value("staged", false);
+        return engine.Diff(path, staged);
+    }
+
+    if (action == "repo.stage") {
+        engine.Stage(StringList(payload, "paths"));
+        return Ok();
+    }
+
+    if (action == "repo.unstage") {
+        engine.Unstage(StringList(payload, "paths"));
+        return Ok();
+    }
+
+    if (action == "repo.discard") {
+        engine.Discard(StringList(payload, "paths"));
+        return Ok();
+    }
+
+    if (action == "repo.commit") {
+        return engine.Commit(payload.value("summary", ""), payload.value("body", ""));
+    }
+
+    if (action == "repo.branches") return engine.Branches();
+
+    if (action == "repo.createBranch") {
+        engine.CreateBranch(payload.value("name", ""), payload.value("checkout", true));
+        return Ok();
+    }
+
+    if (action == "repo.checkout") {
+        engine.Checkout(payload.value("name", ""));
+        return Ok();
+    }
+
+    if (action == "repo.log") {
+        int limit = payload.value("limit", 60);
+        int skip = payload.value("skip", 0);
+        nlohmann::json data;
+        data["commits"] = engine.Log(limit, skip);
+        return data;
+    }
+
+    if (action == "repo.commitDetail") {
+        return engine.CommitDetail(payload.value("hash", "HEAD"));
+    }
+
+    if (action == "repo.fetch") {
+        ApplyCredentials();
+        return engine.Fetch();
+    }
+
+    if (action == "repo.pull") {
+        ApplyCredentials();
+        return engine.Pull();
+    }
+
+    if (action == "repo.push") {
+        ApplyCredentials();
+        return engine.Push();
+    }
+
+    if (action == "repo.config.get") return engine.UserConfig();
+
+    if (action == "repo.config.set") {
+        engine.SetUserConfig(payload.value("name", ""), payload.value("email", ""));
+        return Ok();
+    }
+
+    throw std::runtime_error("未知操作：" + action);
 }
 
 } // namespace gitforge
