@@ -255,6 +255,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     ComPtr<ICoreWebView2EnvironmentOptions> options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
     if (options) {
         options->put_Language(L"zh-CN");
+        // 禁用 GPU 硬件加速：远程桌面/虚拟机/无独显环境下，Chromium 的 GPU
+        // 合成会失败导致白屏（DOM 正常但画面全白），改用软件渲染保证兼容性。
+        options->put_AdditionalBrowserArguments(L"--disable-gpu --disable-gpu-compositing");
     }
 
     auto env_handler = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
