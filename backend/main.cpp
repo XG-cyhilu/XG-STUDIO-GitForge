@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <wrl.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <string>
 #include <memory>
 #include <fstream>
@@ -48,6 +49,15 @@ static void log_diag(const std::string& s) {
     path += "diag.log";
     std::ofstream f(path, std::ios::app);
     if (f.good()) f << s << std::endl;
+}
+
+// exe 所在目录（宽字符，末尾带反斜杠）
+static std::wstring exe_dir() {
+    wchar_t exe[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring p(exe);
+    size_t pos = p.find_last_of(L"\\/");
+    return p.substr(0, pos + 1);
 }
 
 // 前端资源目录（exe 同目录 frontend/）
@@ -179,6 +189,33 @@ static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* en
                             return S_OK;
                         }
                         log_diag("[diag] NavigationCompleted OK");
+
+                        // 记录窗口与 WebView2 显示状态
+                        RECT cr = {0}; GetClientRect(g_hwnd, &cr);
+                        RECT wr = {0}; GetWindowRect(g_hwnd, &wr);
+                        RECT vb = {0}; if (g_controller) g_controller->get_Bounds(&vb);
+                        log_diag("[diag] clientRect=" + std::to_string(cr.right - cr.left) + "x" + std::to_string(cr.bottom - cr.top)
+                            + " windowRect=" + std::to_string(wr.left) + "," + std::to_string(wr.top) + "," + std::to_string(wr.right) + "," + std::to_string(wr.bottom)
+                            + " visible=" + std::to_string(IsWindowVisible(g_hwnd))
+                            + " webviewBounds=" + std::to_string(vb.right - vb.left) + "x" + std::to_string(vb.bottom - vb.top));
+
+                        // 截取 WebView2 实际渲染画面
+                        std::wstring shotPath = exe_dir() + L"preview.png";
+                        IStream* pStream = nullptr;
+                        HRESULT hrStream = SHCreateStreamOnFileW(shotPath.c_str(),
+                            STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE, &pStream);
+                        if (SUCCEEDED(hrStream)) {
+                            sender->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, pStream,
+                                Callback<ICoreWebView2CapturePreviewCompletedHandler>(
+                                    [pStream](HRESULT hr) -> HRESULT {
+                                        pStream->Release();
+                                        log_diag("[diag] CapturePreview hr=" + std::to_string(hr));
+                                        return S_OK;
+                                    }).Get());
+                        } else {
+                            log_diag("[diag] SHCreateStreamOnFileW failed hr=" + std::to_string(hrStream));
+                        }
+
                         std::wstring js = LR"JS(
                             (function(){
                                 var app = document.getElementById('app');
@@ -255,9 +292,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     ComPtr<ICoreWebView2EnvironmentOptions> options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
     if (options) {
         options->put_Language(L"zh-CN");
-        // 禁用 GPU 硬件加速：远程桌面/虚拟机/无独显环境下，Chromium 的 GPU
-        // 合成会失败导致白屏（DOM 正常但画面全白），改用软件渲染保证兼容性。
-        options->put_AdditionalBrowserArguments(L"--disable-gpu --disable-gpu-compositing");
+        // 兼容老显卡/老驱动（Intel HD 4000、NVS 5400M 等）：
+        // 1) 禁用 GPU 硬件加速，改用软件渲染，避免 GPU 合成上屏失败；
+        // 2) 关闭 CalculateNativeWinOcclusion，避免 Chromium 误判窗口被遮挡
+        //    而不上屏渲染（表现为离屏渲染正常、但窗口白屏）。
+        options->put_AdditionalBrowserArguments(
+            L"--disable-gpu --disable-gpu-compositing --disable-features=CalculateNativeWinOcclusion");
     }
 
     auto env_handler = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
