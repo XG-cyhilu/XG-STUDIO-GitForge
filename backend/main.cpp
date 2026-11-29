@@ -1,0 +1,194 @@
+#include <windows.h>
+#include <wrl.h>
+#include <shlobj.h>
+#include <string>
+#include <memory>
+
+#include "WebView2.h"
+#include "WebView2EnvironmentOptions.h"
+#include "bridge.h"
+#include "git_engine.h"
+
+using namespace Microsoft::WRL;
+
+namespace {
+    HWND g_hwnd = nullptr;
+    ComPtr<ICoreWebView2Controller> g_controller;
+    ComPtr<ICoreWebView2> g_webview;
+    std::unique_ptr<gitforge::Bridge> g_bridge;
+
+    const wchar_t kWindowClass[] = L"GitForgeWindow";
+    const wchar_t kWindowTitle[] = L"GitForge - 中文 Git 客户端";
+    const wchar_t kVirtualHost[] = L"app";
+}
+
+static std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return L"";
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    std::wstring out(len - 1, 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &out[0], len);
+    return out;
+}
+
+// 前端资源目录（exe 同目录 frontend/）
+static std::wstring frontend_dir() {
+    wchar_t exe[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring p(exe);
+    size_t pos = p.find_last_of(L"\\/");
+    return p.substr(0, pos + 1) + L"frontend";
+}
+
+// 用户数据目录（%LOCALAPPDATA%\GitForge）
+static std::wstring user_data_dir() {
+    wchar_t buf[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, buf))) {
+        return std::wstring(buf) + L"\\GitForge";
+    }
+    return L"";
+}
+
+static void resize_webview() {
+    if (!g_controller) return;
+    RECT rc;
+    GetClientRect(g_hwnd, &rc);
+    g_controller->put_Bounds(rc);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_SIZE:
+            resize_webview();
+            return 0;
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+// WebView2 环境创建完成的回调
+static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* env) {
+    if (FAILED(result) || !env) return result;
+
+    // 设置前端资源虚拟主机映射（ICoreWebView2_3 接口）
+    ComPtr<ICoreWebView2_3> env3;
+    if (SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env3)))) {
+        env3->SetVirtualHostNameToFolderMapping(
+            kVirtualHost, frontend_dir().c_str(),
+            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+    }
+
+    auto controller_handler = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+        [](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
+            if (FAILED(hr) || !controller) return hr;
+
+            g_controller = controller;
+            g_controller->get_CoreWebView2(&g_webview);
+
+            // 设置
+            ComPtr<ICoreWebView2Settings> settings;
+            g_webview->get_Settings(&settings);
+            if (settings) {
+                settings->put_IsScriptEnabled(TRUE);
+                settings->put_AreDefaultScriptDialogsEnabled(TRUE);
+                settings->put_AreDevToolsEnabled(TRUE);
+            }
+
+            // 初始化桥
+            g_bridge = std::make_unique<gitforge::Bridge>(
+                [](const std::string& s) {
+                    if (g_webview) {
+                        g_webview->PostWebMessageAsJson(utf8_to_wide(s).c_str());
+                    }
+                });
+
+            // 接收前端消息
+            g_webview->add_WebMessageReceived(
+                Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                    [](ICoreWebView2* sender, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                        LPWSTR msg = nullptr;
+                        if (SUCCEEDED(args->TryGetWebMessageAsString(&msg)) && msg && g_bridge) {
+                            int len = WideCharToMultiByte(CP_UTF8, 0, msg, -1, nullptr, 0, nullptr, nullptr);
+                            std::string text(len - 1, 0);
+                            WideCharToMultiByte(CP_UTF8, 0, msg, -1, &text[0], len, nullptr, nullptr);
+                            g_bridge->handleMessage(text);
+                        }
+                        if (msg) CoTaskMemFree(msg);
+                        return S_OK;
+                    }).Get(),
+                nullptr);
+
+            // 加载 GitForge 配置里的凭据
+            auto cfg = gitforge::Bridge::loadAppConfig();
+            if (cfg.contains("github")) {
+                gitforge::g_credentials.username = cfg["github"].value("username", "");
+                gitforge::g_credentials.token = cfg["github"].value("token", "");
+            }
+            if (cfg.contains("baseDir")) {
+                gitforge::GitEngine::baseDir = cfg["baseDir"].get<std::string>();
+            }
+
+            resize_webview();
+            ShowWindow(g_hwnd, SW_SHOW);
+            UpdateWindow(g_hwnd);
+
+            g_webview->Navigate(L"https://app/index.html");
+            return S_OK;
+        });
+
+    env->CreateCoreWebView2Controller(g_hwnd, controller_handler.Get());
+    return S_OK;
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    SetProcessDPIAware();
+
+    // 注册窗口类
+    WNDCLASSEXW wc = {0};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = kWindowClass;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    RegisterClassExW(&wc);
+
+    // 创建窗口
+    RECT rc = {0, 0, 1200, 800};
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    g_hwnd = CreateWindowExW(0, kWindowClass, kWindowTitle, WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
+        nullptr, nullptr, hInstance, nullptr);
+    if (!g_hwnd) return 1;
+
+    // 创建 WebView2 环境
+    ComPtr<ICoreWebView2EnvironmentOptions> options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
+    if (options) {
+        options->put_Language(L"zh-CN");
+    }
+
+    auto env_handler = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+        [](HRESULT hr, ICoreWebView2Environment* env) -> HRESULT {
+            return OnEnvironmentCreated(hr, env);
+        });
+
+    HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
+        nullptr, user_data_dir().c_str(), options.Get(), env_handler.Get());
+    if (FAILED(hr)) {
+        MessageBoxW(nullptr, L"WebView2 初始化失败，请确认已安装 WebView2 运行时。", L"错误", MB_ICONERROR);
+        return 1;
+    }
+
+    // 消息循环
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    CoUninitialize();
+    return (int)msg.wParam;
+}

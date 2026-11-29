@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GitForge - 中文 Git 客户端</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app" v-cloak>
+    <!-- 顶部栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 16 16" class="logo"><path fill="currentColor" d="M7.976 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.5c-2.24.49-2.71-.95-2.71-.95-.37-.93-.9-1.18-.9-1.18-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.23 1.88.87 2.34.67.07-.52.28-.87.51-1.07-1.78-.2-3.65-.89-3.65-3.96 0-.87.31-1.59.82-2.15-.08-.2-.36-1.01.08-2.11 0 0 .67-.21 2.2.82a7.7 7.7 0 0 1 4 0c1.52-1.03 2.19-.82 2.19-.82.44 1.1.16 1.91.08 2.11.51.56.82 1.28.82 2.15 0 3.08-1.87 3.76-3.66 3.96.29.25.55.74.55 1.49v2.2c0 .21.15.46.55.38A8 8 0 0 0 7.976 0z"/></svg>
+        <span>GitForge</span>
+      </div>
+
+      <div class="repo-meta" v-if="repo">
+        <span class="repo-name">{{ repoName }}</span>
+        <span class="branch-chip" v-if="currentBranch">
+          <svg viewBox="0 0 16 16" class="ic"><path fill="currentColor" d="M11.75 2.5a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5zm-2.25.75a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.492 2.492 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25zM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5zM3.5 3.25a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0z"/></svg>
+          {{ currentBranch }}
+        </span>
+      </div>
+
+      <div class="topbar-actions" v-if="repo">
+        <button class="btn" @click="doPull" :disabled="busy">拉取</button>
+        <button class="btn btn-primary" @click="doPush" :disabled="busy">推送</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- 侧边栏 -->
+      <aside class="sidebar">
+        <div class="sidebar-actions">
+          <button class="btn btn-primary btn-block" @click="showClone = true">克隆仓库</button>
+          <button class="btn btn-block" @click="openFolder">打开本地仓库</button>
+          <button class="btn btn-block" @click="newRepo">新建仓库</button>
+        </div>
+
+        <div class="sidebar-title">最近仓库</div>
+        <ul class="repo-list">
+          <li v-for="(r, i) in recent" :key="i" class="repo-item" :class="{active: r===repoPath}" @click="loadRepo(r)">
+            <span class="repo-item-name">{{ basename(r) }}</span>
+            <span class="repo-item-path">{{ r }}</span>
+          </li>
+          <li v-if="recent.length===0" class="empty">暂无仓库</li>
+        </ul>
+      </aside>
+
+      <!-- 主内容 -->
+      <main class="content">
+        <!-- 空状态 -->
+        <div class="welcome" v-if="!repo">
+          <h1>欢迎使用 GitForge</h1>
+          <p>一款面向中文用户的 Git 图形化客户端，让版本管理更简单。</p>
+          <div class="welcome-cards">
+            <div class="wcard" @click="showClone = true">
+              <div class="wcard-icon">⬇</div>
+              <div class="wcard-title">克隆仓库</div>
+              <div class="wcard-desc">从远程地址拉取代码到本地</div>
+            </div>
+            <div class="wcard" @click="openFolder">
+              <div class="wcard-icon">📂</div>
+              <div class="wcard-title">打开本地仓库</div>
+              <div class="wcard-desc">选择已有的 Git 仓库目录</div>
+            </div>
+            <div class="wcard" @click="newRepo">
+              <div class="wcard-icon">✨</div>
+              <div class="wcard-title">新建仓库</div>
+              <div class="wcard-desc">初始化一个全新的仓库</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 仓库视图 -->
+        <template v-else>
+          <nav class="tabs">
+            <button :class="{active: tab==='changes'}" @click="tab='changes'">变更</button>
+            <button :class="{active: tab==='history'}" @click="switchTab('history')">历史</button>
+            <button :class="{active: tab==='branches'}" @click="switchTab('branches')">分支</button>
+            <button :class="{active: tab==='remote'}" @click="switchTab('remote')">远程</button>
+          </nav>
+
+          <!-- 变更 -->
+          <section v-show="tab==='changes'" class="tab-panel">
+            <div class="changes-grid">
+              <div class="file-col">
+                <div class="col-header">暂存区 ({{ stagedFiles.length }})</div>
+                <ul class="file-list">
+                  <li v-for="f in stagedFiles" :key="f.path" class="file-item" :class="{sel: selected===f.path && !selectedStaged}" @click="selectFile(f, true)">
+                    <input type="checkbox" checked @change="toggleStage(f, false)" @click.stop>
+                    <span class="st st-staged">M</span>
+                    <span class="fname">{{ f.path }}</span>
+                  </li>
+                  <li v-if="stagedFiles.length===0" class="empty">没有已暂存的变更</li>
+                </ul>
+
+                <div class="col-header" style="margin-top:16px">变更 ({{ unstagedFiles.length }})</div>
+                <ul class="file-list">
+                  <li v-for="f in unstagedFiles" :key="f.path" class="file-item" :class="{sel: selected===f.path && selectedStaged}" @click="selectFile(f, false)">
+                    <input type="checkbox" @change="toggleStage(f, true)" @click.stop>
+                    <span class="st" :class="statusClass(f)">{{ statusLetter(f) }}</span>
+                    <span class="fname">{{ f.path }}</span>
+                  </li>
+                  <li v-if="unstagedFiles.length===0" class="empty">工作区是干净的</li>
+                </ul>
+              </div>
+
+              <div class="diff-col">
+                <div v-if="!selected" class="empty-hint">点击左侧文件查看差异</div>
+                <div v-else class="diff-view">
+                  <div class="diff-head">{{ selected }}</div>
+                  <pre class="diff-body" v-html="renderedDiff"></pre>
+                </div>
+
+                <div class="commit-box">
+                  <textarea v-model="commitMessage" placeholder="提交信息（必填）" rows="3"></textarea>
+                  <div class="commit-row">
+                    <span class="hint">共 {{ stagedFiles.length }} 个文件待提交</span>
+                    <button class="btn btn-primary" @click="doCommit" :disabled="!commitMessage.trim() || stagedFiles.length===0">提交到 {{ currentBranch || '当前分支' }}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 历史 -->
+          <section v-show="tab==='history'" class="tab-panel">
+            <div class="history-list">
+              <div v-for="c in commits" :key="c.sha" class="commit-item">
+                <div class="commit-avatar">{{ (c.author||'?')[0] }}</div>
+                <div class="commit-main">
+                  <div class="commit-msg">{{ firstLine(c.message) }}</div>
+                  <div class="commit-meta">{{ c.author }} · {{ fmtTime(c.time) }} · <span class="sha">{{ c.short_sha }}</span></div>
+                </div>
+              </div>
+              <div v-if="commits.length===0" class="empty">暂无提交记录</div>
+            </div>
+          </section>
+
+          <!-- 分支 -->
+          <section v-show="tab==='branches'" class="tab-panel">
+            <div class="branch-head">
+              <input v-model="newBranchName" placeholder="新分支名称" class="textbox">
+              <button class="btn btn-primary" @click="createBranch" :disabled="!newBranchName.trim()">创建分支</button>
+            </div>
+            <ul class="branch-list">
+              <li v-for="b in branchList" :key="b.name" class="branch-item" :class="{head: b.is_head}">
+                <div>
+                  <span class="bname">{{ b.name }}</span>
+                  <span v-if="b.is_head" class="badge">当前</span>
+                </div>
+                <button v-if="!b.is_head" class="btn btn-sm" @click="checkoutBranch(b.name)">切换</button>
+              </li>
+            </ul>
+          </section>
+
+          <!-- 远程 -->
+          <section v-show="tab==='remote'" class="tab-panel">
+            <h3>远程仓库</h3>
+            <ul class="remote-list">
+              <li v-for="r in remotes" :key="r.name" class="remote-item">
+                <span class="rname">{{ r.name }}</span>
+                <span class="rurl">{{ r.url }}</span>
+              </li>
+              <li v-if="remotes.length===0" class="empty">未配置远程仓库</li>
+            </ul>
+
+            <div class="remote-actions">
+              <button class="btn" @click="doFetch" :disabled="busy">抓取</button>
+              <button class="btn" @click="doPull" :disabled="busy">拉取</button>
+              <button class="btn btn-primary" @click="doPush" :disabled="busy">推送</button>
+            </div>
+
+            <h3 style="margin-top:24px">GitHub 账号</h3>
+            <p class="hint">推送/拉取私有仓库时，需要填写 GitHub 用户名和个人访问令牌（Token）。</p>
+            <div class="account-form">
+              <input v-model="ghUser" placeholder="GitHub 用户名" class="textbox">
+              <input v-model="ghToken" type="password" placeholder="个人访问令牌 (Personal Access Token)" class="textbox">
+              <button class="btn btn-primary" @click="saveAccount">保存账号</button>
+            </div>
+          </section>
+        </template>
+      </main>
+    </div>
+
+    <!-- 克隆弹窗 -->
+    <div class="modal-mask" v-if="showClone" @click.self="showClone=false">
+      <div class="modal">
+        <h3>克隆仓库</h3>
+        <input v-model="cloneUrl" placeholder="仓库地址，例如 https://github.com/user/repo.git" class="textbox">
+        <div class="clone-dest">
+          <input v-model="cloneDest" placeholder="目标目录" class="textbox">
+          <button class="btn" @click="pickCloneDest">浏览…</button>
+        </div>
+        <div class="modal-actions">
+          <button class="btn" @click="showClone=false">取消</button>
+          <button class="btn btn-primary" @click="doClone" :disabled="busy">{{ busy ? '克隆中…' : '克隆' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 提示 -->
+    <div class="toast" v-if="toast" :class="toast.type">{{ toast.text }}</div>
+  </div>
+
+  <script src="vendor/vue.global.prod.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

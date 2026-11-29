@@ -1,0 +1,22 @@
+# 构建产物
+build/
+out/
+.vs/
+
+# 构建日志
+build_*.log
+
+# 第三方依赖（由 build.ps1 自动下载）
+third_party/
+
+# libgit2 构建缓存
+third_party/libgit2/build/
+
+# 运行时配置
+config.json
+
+# IDE
+*.user
+*.suo
+.idea/
+.vscode/
