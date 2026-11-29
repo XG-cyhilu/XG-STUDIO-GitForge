@@ -2,10 +2,10 @@
 #include <wrl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
+#include <shobjidl.h>
 #include <string>
 #include <memory>
 #include <fstream>
-#include <mutex>
 
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
@@ -16,13 +16,14 @@ using namespace Microsoft::WRL;
 
 namespace {
     HWND g_hwnd = nullptr;
+    ComPtr<ICoreWebView2Environment> g_env;
     ComPtr<ICoreWebView2Controller> g_controller;
     ComPtr<ICoreWebView2> g_webview;
     std::unique_ptr<gitforge::Bridge> g_bridge;
 
     const wchar_t kWindowClass[] = L"GitForgeWindow";
     const wchar_t kWindowTitle[] = L"GitForge - 中文 Git 客户端";
-    const wchar_t kVirtualHost[] = L"app";
+    const wchar_t kHostOrigin[] = L"https://gitforge.local/";
 }
 
 static std::wstring utf8_to_wide(const std::string& s) {
@@ -33,33 +34,6 @@ static std::wstring utf8_to_wide(const std::string& s) {
     return out;
 }
 
-// 诊断日志：写入 exe 同目录 diag.log（便于排查白屏等问题）
-static void log_diag(const std::string& s) {
-    static std::mutex m;
-    std::lock_guard<std::mutex> lk(m);
-    wchar_t exe[MAX_PATH] = {0};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring p(exe);
-    size_t pos = p.find_last_of(L"\\/");
-    std::wstring dir = p.substr(0, pos + 1);
-    std::string path;
-    int len = WideCharToMultiByte(CP_UTF8, 0, dir.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    path.resize(len - 1);
-    WideCharToMultiByte(CP_UTF8, 0, dir.c_str(), -1, &path[0], len, nullptr, nullptr);
-    path += "diag.log";
-    std::ofstream f(path, std::ios::app);
-    if (f.good()) f << s << std::endl;
-}
-
-// exe 所在目录（宽字符，末尾带反斜杠）
-static std::wstring exe_dir() {
-    wchar_t exe[MAX_PATH] = {0};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring p(exe);
-    size_t pos = p.find_last_of(L"\\/");
-    return p.substr(0, pos + 1);
-}
-
 // 前端资源目录（exe 同目录 frontend/）
 static std::wstring frontend_dir() {
     wchar_t exe[MAX_PATH] = {0};
@@ -67,6 +41,73 @@ static std::wstring frontend_dir() {
     std::wstring p(exe);
     size_t pos = p.find_last_of(L"\\/");
     return p.substr(0, pos + 1) + L"frontend";
+}
+
+static const wchar_t* mime_for(const std::wstring& path) {
+    size_t dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos) return L"application/octet-stream";
+    std::wstring ext = path.substr(dot + 1);
+    for (auto& ch : ext) ch = towlower(ch);
+    if (ext == L"html" || ext == L"htm") return L"text/html; charset=utf-8";
+    if (ext == L"css") return L"text/css; charset=utf-8";
+    if (ext == L"js") return L"text/javascript; charset=utf-8";
+    if (ext == L"json") return L"application/json; charset=utf-8";
+    if (ext == L"svg") return L"image/svg+xml";
+    if (ext == L"png") return L"image/png";
+    if (ext == L"jpg" || ext == L"jpeg") return L"image/jpeg";
+    if (ext == L"ico") return L"image/x-icon";
+    if (ext == L"woff2") return L"font/woff2";
+    return L"application/octet-stream";
+}
+
+// 从磁盘读取 frontend 文件并响应 WebView2 请求（替代虚拟主机映射，规避其在新运行时上的上屏 bug）
+static HRESULT respond_asset(ICoreWebView2WebResourceRequestedEventArgs* args, int status,
+                             const wchar_t* reason, const wchar_t* mime, const void* data, size_t size) {
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, size ? size : 1);
+    if (!mem) return E_OUTOFMEMORY;
+    void* dst = GlobalLock(mem);
+    if (size) memcpy(dst, data, size);
+    GlobalUnlock(mem);
+
+    IStream* stream = nullptr;
+    HRESULT hr = CreateStreamOnHGlobal(mem, TRUE, &stream);
+    if (FAILED(hr)) { GlobalFree(mem); return hr; }
+
+    std::wstring headers = std::wstring(L"Content-Type: ") + mime +
+                           L"\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n";
+    ComPtr<ICoreWebView2WebResourceResponse> response;
+    hr = g_env->CreateWebResourceResponse(stream, status, reason, headers.c_str(), &response);
+    stream->Release();
+    if (FAILED(hr)) return hr;
+    return args->put_Response(response.Get());
+}
+
+static HRESULT serve_asset(ICoreWebView2WebResourceRequestedEventArgs* args) {
+    ComPtr<ICoreWebView2WebResourceRequest> request;
+    args->get_Request(&request);
+    if (!request) return E_FAIL;
+
+    LPWSTR rawUri = nullptr;
+    request->get_Uri(&rawUri);
+    std::wstring uri = rawUri ? rawUri : L"";
+    CoTaskMemFree(rawUri);
+
+    std::wstring relative = L"index.html";
+    if (uri.rfind(kHostOrigin, 0) == 0) relative = uri.substr(wcslen(kHostOrigin));
+    size_t cut = relative.find_first_of(L"?#");
+    if (cut != std::wstring::npos) relative = relative.substr(0, cut);
+    if (relative.empty() || relative == L"/") relative = L"index.html";
+    if (relative[0] == L'/') relative.erase(0, 1);
+
+    std::wstring fullpath = frontend_dir() + L"\\" + relative;
+    for (auto& ch : fullpath) if (ch == L'/') ch = L'\\';
+    std::ifstream f(fullpath, std::ios::binary);
+    if (!f.good()) {
+        const char* body = "404";
+        return respond_asset(args, 404, L"Not Found", L"text/plain; charset=utf-8", body, 3);
+    }
+    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return respond_asset(args, 200, L"OK", mime_for(relative), content.data(), content.size());
 }
 
 // 用户数据目录（%LOCALAPPDATA%\GitForge）
@@ -82,7 +123,7 @@ static void resize_webview() {
     if (!g_controller) return;
     RECT rc;
     GetClientRect(g_hwnd, &rc);
-    g_controller->put_Bounds(rc);
+    g_controller->put_Bounds(RECT{0, 0, rc.right - rc.left, rc.bottom - rc.top});
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -98,45 +139,61 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 }
 
+// 用现代 IFileOpenDialog 选择文件夹（以主窗口为父窗口，UI 线程调用）
+static std::wstring pick_folder() {
+    std::wstring result;
+    IFileOpenDialog* pfd = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pfd));
+    if (SUCCEEDED(hr)) {
+        pfd->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        hr = pfd->Show(g_hwnd);
+        if (SUCCEEDED(hr)) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(pfd->GetResult(&item))) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    result = path;
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        pfd->Release();
+    }
+    return result;
+}
+
 // WebView2 环境创建完成的回调
 static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* env) {
     if (FAILED(result) || !env) return result;
-
-    std::wstring fdir = frontend_dir();
-    {
-        std::string fd;
-        int len = WideCharToMultiByte(CP_UTF8, 0, fdir.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        fd.resize(len - 1);
-        WideCharToMultiByte(CP_UTF8, 0, fdir.c_str(), -1, &fd[0], len, nullptr, nullptr);
-        log_diag("[diag] frontend_dir=" + fd);
-    }
+    g_env = env;
 
     auto controller_handler = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-        [fdir](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
+        [](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
             if (FAILED(hr) || !controller) return hr;
 
             g_controller = controller;
             g_controller->get_CoreWebView2(&g_webview);
-
-            // 设置前端资源虚拟主机映射（ICoreWebView2_3 是 WebView 主对象的接口）
-            ComPtr<ICoreWebView2_3> wv3;
-            HRESULT hrQI = g_webview->QueryInterface(IID_PPV_ARGS(&wv3));
-            log_diag("[diag] QI ICoreWebView2_3 hr=" + std::to_string(hrQI));
-            if (SUCCEEDED(hrQI)) {
-                HRESULT hrMap = wv3->SetVirtualHostNameToFolderMapping(
-                    kVirtualHost, fdir.c_str(),
-                    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-                log_diag("[diag] SetVirtualHostNameToFolderMapping hr=" + std::to_string(hrMap));
-            }
 
             // 设置
             ComPtr<ICoreWebView2Settings> settings;
             g_webview->get_Settings(&settings);
             if (settings) {
                 settings->put_IsScriptEnabled(TRUE);
+                settings->put_IsWebMessageEnabled(TRUE);
                 settings->put_AreDefaultScriptDialogsEnabled(TRUE);
                 settings->put_AreDevToolsEnabled(TRUE);
             }
+            g_controller->put_IsVisible(TRUE);
+
+            // 用 WebResourceRequested 拦截提供前端资源（替代虚拟主机映射）
+            g_webview->AddWebResourceRequestedFilter(L"https://gitforge.local/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+            g_webview->add_WebResourceRequested(
+                Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+                    [](ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+                        return serve_asset(args);
+                    }).Get(),
+                nullptr);
 
             // 初始化桥
             g_bridge = std::make_unique<gitforge::Bridge>(
@@ -173,80 +230,8 @@ static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* en
             }
 
             resize_webview();
-            ShowWindow(g_hwnd, SW_SHOW);
-            UpdateWindow(g_hwnd);
 
-            // 诊断：导航完成事件，检查页面加载与前端渲染状态
-            g_webview->add_NavigationCompleted(
-                Callback<ICoreWebView2NavigationCompletedEventHandler>(
-                    [](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
-                        BOOL ok = FALSE;
-                        args->get_IsSuccess(&ok);
-                        if (!ok) {
-                            COREWEBVIEW2_WEB_ERROR_STATUS st;
-                            args->get_WebErrorStatus(&st);
-                            log_diag("[diag] NavigationCompleted FAILED status=" + std::to_string((int)st));
-                            return S_OK;
-                        }
-                        log_diag("[diag] NavigationCompleted OK");
-
-                        // 记录窗口与 WebView2 显示状态
-                        RECT cr = {0}; GetClientRect(g_hwnd, &cr);
-                        RECT wr = {0}; GetWindowRect(g_hwnd, &wr);
-                        RECT vb = {0}; if (g_controller) g_controller->get_Bounds(&vb);
-                        log_diag("[diag] clientRect=" + std::to_string(cr.right - cr.left) + "x" + std::to_string(cr.bottom - cr.top)
-                            + " windowRect=" + std::to_string(wr.left) + "," + std::to_string(wr.top) + "," + std::to_string(wr.right) + "," + std::to_string(wr.bottom)
-                            + " visible=" + std::to_string(IsWindowVisible(g_hwnd))
-                            + " webviewBounds=" + std::to_string(vb.right - vb.left) + "x" + std::to_string(vb.bottom - vb.top));
-
-                        // 截取 WebView2 实际渲染画面
-                        std::wstring shotPath = exe_dir() + L"preview.png";
-                        IStream* pStream = nullptr;
-                        HRESULT hrStream = SHCreateStreamOnFileW(shotPath.c_str(),
-                            STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE, &pStream);
-                        if (SUCCEEDED(hrStream)) {
-                            sender->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, pStream,
-                                Callback<ICoreWebView2CapturePreviewCompletedHandler>(
-                                    [pStream](HRESULT hr) -> HRESULT {
-                                        pStream->Release();
-                                        log_diag("[diag] CapturePreview hr=" + std::to_string(hr));
-                                        return S_OK;
-                                    }).Get());
-                        } else {
-                            log_diag("[diag] SHCreateStreamOnFileW failed hr=" + std::to_string(hrStream));
-                        }
-
-                        std::wstring js = LR"JS(
-                            (function(){
-                                var app = document.getElementById('app');
-                                return JSON.stringify({
-                                    vue: (typeof Vue),
-                                    webview: !!(window.chrome && window.chrome.webview),
-                                    appChildren: app ? app.children.length : -1,
-                                    appDisplay: app ? getComputedStyle(app).display : 'none',
-                                    bodyText: document.body ? document.body.innerText.substring(0, 80) : '',
-                                    errs: (window.__jsErrors || [])
-                                });
-                            })()
-                        )JS";
-                        sender->ExecuteScript(js.c_str(),
-                            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
-                                [](HRESULT hr, LPCWSTR result) -> HRESULT {
-                                    if (SUCCEEDED(hr) && result) {
-                                        int len = WideCharToMultiByte(CP_UTF8, 0, result, -1, nullptr, 0, nullptr, nullptr);
-                                        std::string s(len - 1, 0);
-                                        WideCharToMultiByte(CP_UTF8, 0, result, -1, &s[0], len, nullptr, nullptr);
-                                        log_diag("[diag] frontend state: " + s);
-                                    } else {
-                                        log_diag("[diag] ExecuteScript failed hr=" + std::to_string(hr));
-                                    }
-                                    return S_OK;
-                                }).Get());
-                        return S_OK;
-                    }).Get(),
-                nullptr);
-
-            g_webview->Navigate(L"https://app/index.html");
+            g_webview->Navigate(L"https://gitforge.local/index.html");
             return S_OK;
         });
 
@@ -255,8 +240,11 @@ static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* en
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+    // Per-Monitor DPI 感知（与 WebView2 的 DPI 语义一致，避免 125% 缩放下渲染帧画到窗口外导致白屏）
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        SetProcessDPIAware();
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    SetProcessDPIAware();
 
     // 单实例检测：避免多个实例共享 WebView2 用户数据目录导致白屏
     HANDLE hSingle = CreateMutexW(nullptr, TRUE, L"GitForge_SingleInstance");
@@ -280,24 +268,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     RegisterClassExW(&wc);
 
-    // 创建窗口
-    RECT rc = {0, 0, 1200, 800};
-    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    // 创建窗口（按实际 DPI 缩放尺寸）
+    DWORD dpi = GetDpiForSystem();
+    RECT rc = {0, 0, MulDiv(1200, dpi, 96), MulDiv(800, dpi, 96)};
+    AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
     g_hwnd = CreateWindowExW(0, kWindowClass, kWindowTitle, WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, hInstance, nullptr);
     if (!g_hwnd) return 1;
 
+    // 先显示窗口，再初始化 WebView2（窗口可见时创建 controller，合成层才能正确挂载上屏）
+    ShowWindow(g_hwnd, SW_SHOW);
+    UpdateWindow(g_hwnd);
+
+    // 注册文件夹选择回调（供前端「打开本地仓库/新建仓库」调用）
+    gitforge::g_folderPicker = []() -> std::wstring { return pick_folder(); };
+
     // 创建 WebView2 环境
     ComPtr<ICoreWebView2EnvironmentOptions> options = Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
     if (options) {
         options->put_Language(L"zh-CN");
-        // 兼容老显卡/老驱动（Intel HD 4000、NVS 5400M 等）：
-        // 1) 禁用 GPU 硬件加速，改用软件渲染，避免 GPU 合成上屏失败；
-        // 2) 关闭 CalculateNativeWinOcclusion，避免 Chromium 误判窗口被遮挡
-        //    而不上屏渲染（表现为离屏渲染正常、但窗口白屏）。
-        options->put_AdditionalBrowserArguments(
-            L"--disable-gpu --disable-gpu-compositing --disable-features=CalculateNativeWinOcclusion");
+        options->put_AdditionalBrowserArguments(L"--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
     }
 
     auto env_handler = Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(

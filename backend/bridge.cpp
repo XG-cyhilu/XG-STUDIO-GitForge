@@ -10,6 +10,9 @@ namespace gitforge {
 
 using nlohmann::json;
 
+// 文件夹选择回调（由 main.cpp 注册）
+std::function<std::wstring()> g_folderPicker;
+
 // 应用配置路径：exe 同目录 config.json
 static std::string app_config_path() {
     wchar_t exe[MAX_PATH] = {0};
@@ -169,20 +172,15 @@ void Bridge::dispatch(long long id, const std::string& method, const json& param
             respond(id, json{{"ok", true}});
         }
         else if (method == "selectFolder") {
-            // 打开系统文件夹选择对话框
-            BROWSEINFOW bi = {0};
-            bi.lpszTitle = L"选择文件夹";
-            bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-            LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+            // 调用宿主注册的文件夹选择对话框（IFileOpenDialog）
             std::string folder;
-            if (pidl) {
-                wchar_t buf[MAX_PATH] = {0};
-                if (SHGetPathFromIDListW(pidl, buf)) {
-                    int len = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
+            if (g_folderPicker) {
+                std::wstring wf = g_folderPicker();
+                if (!wf.empty()) {
+                    int len = WideCharToMultiByte(CP_UTF8, 0, wf.c_str(), -1, nullptr, 0, nullptr, nullptr);
                     folder.resize(len - 1);
-                    WideCharToMultiByte(CP_UTF8, 0, buf, -1, &folder[0], len, nullptr, nullptr);
+                    WideCharToMultiByte(CP_UTF8, 0, wf.c_str(), -1, &folder[0], len, nullptr, nullptr);
                 }
-                CoTaskMemFree(pidl);
             }
             respond(id, json{{"ok", true}, {"folder", folder}});
         }
