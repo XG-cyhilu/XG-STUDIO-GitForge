@@ -3,6 +3,8 @@
 #include <shlobj.h>
 #include <string>
 #include <memory>
+#include <fstream>
+#include <mutex>
 
 #include "WebView2.h"
 #include "WebView2EnvironmentOptions.h"
@@ -28,6 +30,24 @@ static std::wstring utf8_to_wide(const std::string& s) {
     std::wstring out(len - 1, 0);
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &out[0], len);
     return out;
+}
+
+// 诊断日志：写入 exe 同目录 diag.log（便于排查白屏等问题）
+static void log_diag(const std::string& s) {
+    static std::mutex m;
+    std::lock_guard<std::mutex> lk(m);
+    wchar_t exe[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring p(exe);
+    size_t pos = p.find_last_of(L"\\/");
+    std::wstring dir = p.substr(0, pos + 1);
+    std::string path;
+    int len = WideCharToMultiByte(CP_UTF8, 0, dir.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    path.resize(len - 1);
+    WideCharToMultiByte(CP_UTF8, 0, dir.c_str(), -1, &path[0], len, nullptr, nullptr);
+    path += "diag.log";
+    std::ofstream f(path, std::ios::app);
+    if (f.good()) f << s << std::endl;
 }
 
 // 前端资源目录（exe 同目录 frontend/）
@@ -73,6 +93,13 @@ static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* en
     if (FAILED(result) || !env) return result;
 
     std::wstring fdir = frontend_dir();
+    {
+        std::string fd;
+        int len = WideCharToMultiByte(CP_UTF8, 0, fdir.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        fd.resize(len - 1);
+        WideCharToMultiByte(CP_UTF8, 0, fdir.c_str(), -1, &fd[0], len, nullptr, nullptr);
+        log_diag("[diag] frontend_dir=" + fd);
+    }
 
     auto controller_handler = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
         [fdir](HRESULT hr, ICoreWebView2Controller* controller) -> HRESULT {
@@ -83,10 +110,13 @@ static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* en
 
             // 设置前端资源虚拟主机映射（ICoreWebView2_3 是 WebView 主对象的接口）
             ComPtr<ICoreWebView2_3> wv3;
-            if (SUCCEEDED(g_webview->QueryInterface(IID_PPV_ARGS(&wv3)))) {
-                wv3->SetVirtualHostNameToFolderMapping(
+            HRESULT hrQI = g_webview->QueryInterface(IID_PPV_ARGS(&wv3));
+            log_diag("[diag] QI ICoreWebView2_3 hr=" + std::to_string(hrQI));
+            if (SUCCEEDED(hrQI)) {
+                HRESULT hrMap = wv3->SetVirtualHostNameToFolderMapping(
                     kVirtualHost, fdir.c_str(),
                     COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
+                log_diag("[diag] SetVirtualHostNameToFolderMapping hr=" + std::to_string(hrMap));
             }
 
             // 设置
@@ -136,6 +166,49 @@ static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* en
             ShowWindow(g_hwnd, SW_SHOW);
             UpdateWindow(g_hwnd);
 
+            // 诊断：导航完成事件，检查页面加载与前端渲染状态
+            g_webview->add_NavigationCompleted(
+                Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                    [](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) -> HRESULT {
+                        BOOL ok = FALSE;
+                        args->get_IsSuccess(&ok);
+                        if (!ok) {
+                            COREWEBVIEW2_WEB_ERROR_STATUS st;
+                            args->get_WebErrorStatus(&st);
+                            log_diag("[diag] NavigationCompleted FAILED status=" + std::to_string((int)st));
+                            return S_OK;
+                        }
+                        log_diag("[diag] NavigationCompleted OK");
+                        std::wstring js = LR"JS(
+                            (function(){
+                                var app = document.getElementById('app');
+                                return JSON.stringify({
+                                    vue: (typeof Vue),
+                                    webview: !!(window.chrome && window.chrome.webview),
+                                    appChildren: app ? app.children.length : -1,
+                                    appDisplay: app ? getComputedStyle(app).display : 'none',
+                                    bodyText: document.body ? document.body.innerText.substring(0, 80) : '',
+                                    errs: (window.__jsErrors || [])
+                                });
+                            })()
+                        )JS";
+                        sender->ExecuteScript(js.c_str(),
+                            Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                                [](HRESULT hr, LPCWSTR result) -> HRESULT {
+                                    if (SUCCEEDED(hr) && result) {
+                                        int len = WideCharToMultiByte(CP_UTF8, 0, result, -1, nullptr, 0, nullptr, nullptr);
+                                        std::string s(len - 1, 0);
+                                        WideCharToMultiByte(CP_UTF8, 0, result, -1, &s[0], len, nullptr, nullptr);
+                                        log_diag("[diag] frontend state: " + s);
+                                    } else {
+                                        log_diag("[diag] ExecuteScript failed hr=" + std::to_string(hr));
+                                    }
+                                    return S_OK;
+                                }).Get());
+                        return S_OK;
+                    }).Get(),
+                nullptr);
+
             g_webview->Navigate(L"https://app/index.html");
             return S_OK;
         });
@@ -147,6 +220,18 @@ static HRESULT OnEnvironmentCreated(HRESULT result, ICoreWebView2Environment* en
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     SetProcessDPIAware();
+
+    // 单实例检测：避免多个实例共享 WebView2 用户数据目录导致白屏
+    HANDLE hSingle = CreateMutexW(nullptr, TRUE, L"GitForge_SingleInstance");
+    if (hSingle && GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND prev = FindWindowW(kWindowClass, nullptr);
+        if (prev) {
+            ShowWindow(prev, SW_RESTORE);
+            SetForegroundWindow(prev);
+        }
+        CloseHandle(hSingle);
+        return 0;
+    }
 
     // 注册窗口类
     WNDCLASSEXW wc = {0};

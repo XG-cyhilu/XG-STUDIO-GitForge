@@ -4,6 +4,15 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>GitForge - 中文 Git 客户端</title>
+  <script>
+    window.__jsErrors = [];
+    window.addEventListener('error', function (e) {
+      window.__jsErrors.push((e.message || '') + ' @ ' + (e.filename || '') + ':' + (e.lineno || ''));
+    });
+    window.addEventListener('unhandledrejection', function (e) {
+      window.__jsErrors.push('unhandledrejection: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
+    });
+  </script>
   <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
